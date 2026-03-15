@@ -35,8 +35,9 @@ MKV with the commentary intelligently mixed into the surround audio:
   gets the most reduction. Front L/R get moderate reduction. Surrounds stay
   more present to keep the immersive feel. LFE (subwoofer) is untouched.
 - **Disembaudio silencing**: If you have the RiffTrax sync text file, the
-  script automatically detects and silences Disembaudio's lines (the robot
-  voice that reads on-screen text for sync purposes).
+  script silences Disembaudio's lines (the robot voice that reads on-screen
+  text for sync purposes). Requires accurate RiffTrax timestamps — see
+  [Disembaudio Silencing](#disembaudio-silencing) below.
 - **Auto-level matching**: Measures the loudness of both the movie and
   commentary and adjusts automatically, so the mix sounds right regardless of
   how your movie was encoded or mastered.
@@ -91,25 +92,52 @@ The script will prompt you for two things:
 
 Output: `movie_riffed.mkv` in the same directory as the input.
 
-## With Disembaudio Silencing
+## Disembaudio Silencing
 
-If you downloaded the RiffTrax sync text file (the `.txt` file that comes with
-some purchases), use `-d` to automatically silence Disembaudio's lines:
-
-## Wait, What's a "Disembaudio"?
+### Wait, What's a "Disembaudio"?
 
 Disembaudio is a robot character in RiffTrax who reads on-screen text aloud at
 specific moments to help you verify your sync. Lines like "Your brother's soul
 is mine" _(I was working on the 1995 masterpiece "Mortal Kombat" as a test case
 for this script)_ timed to match audio and/or subtitle text in the movie.
 They're useful for syncing but annoying in a pre-synced mux. It usually ends up
-with a really jarring robot voice coming out of nowhere.  The `-d` flag with
-the sync text file automatically detects and silences these lines by
-"listening" to the MP3 at the timecodes specified in the `.txt` file and
-silencing it.
+with a really jarring robot voice coming out of nowhere.
+
+### How It Works
+
+The `-d` flag with the sync text file silences Disembaudio lines by muting
+a fixed window at each RiffTrax timestamp. For each timestamp, the script
+silences from `(timestamp - de-pad)` to `(timestamp + de-search + de-pad)`
+with smooth 30ms fades on each edge. Default: 3s window + 0.15s padding.
+
+### Important: Verify Your Timestamps
+
+The RiffTrax-provided timestamps are approximate (they say so in the file:
+"all times are approximate and should be used simply as a guide"). The script
+silences a window starting at each RiffTrax timestamp, so **the RiffTrax column
+in the txt file must be accurate** for clean results.
+
+To verify and correct timestamps:
+
+1. Open the RiffTrax MP3 in any audio player
+2. For each Disembaudio line, skip to the time listed in the RiffTrax column
+3. If the line doesn't start there, note when it actually starts
+4. Update the RiffTrax column with the corrected time (within ~0.5s is fine)
+
+The Bluray/DVD column doesn't need to be accurate — it's only used for sync
+offset calculation, not silencing.
+
+### Usage
 
 ```bash
+# Basic — uses sync file with default 3s silence window
 ./rifftrax_mux.sh -d sync_file.txt movie.mkv rifftrax.mp3
+
+# If the start of Disembaudio lines are leaking, increase padding
+./rifftrax_mux.sh -d sync_file.txt --de-pad 0.75 movie.mkv rifftrax.mp3
+
+# For longer Disembaudio lines, increase the silence window
+./rifftrax_mux.sh -d sync_file.txt --de-search 4.0 movie.mkv rifftrax.mp3
 ```
 
 ## Fully Automated (No Prompts)
@@ -224,13 +252,13 @@ Required:
   <rifftrax_mp3>        RiffTrax MP3 commentary file
 
 Sync & Timing:
-  -d, --disembaudio FILE  Sync text file (auto-silences Disembaudio)
+  -d, --disembaudio FILE  Sync text file (silences Disembaudio lines)
   --rt-start TIME         Where commentary begins in the MP3 (e.g., 2:38)
   --movie-start TIME      Where to start in the movie (e.g., 0:17)
   -s, --sync SECONDS      Manual sync override (seconds of silence to prepend)
   --skip-disembaudio      Use sync file but don't silence Disembaudio
-  --de-search N           Disembaudio search window in seconds (default: 5.0)
-  --de-pad N              Silence padding around Disembaudio lines (default: 0.3)
+  --de-search N           Silence duration after each timestamp (default: 3.0s)
+  --de-pad N              Extra padding before/after silence (default: 0.15s)
 
 Ducking:
   --duck-target N         Movie dB during commentary (default: -18)
@@ -339,8 +367,10 @@ with `--audio-codec`):
 
 **Movie not ducking enough**: Lower `--duck-target` (e.g., `-24`).
 
-**Disembaudio lines leaking through**: Increase `--de-pad` (e.g., `0.75`) or
-`--de-search` (e.g., `12`).
+**Disembaudio lines leaking through**: First verify your RiffTrax timestamps
+are accurate (listen to the MP3 and check each one). Then try increasing
+`--de-pad` (e.g., `0.75`) to catch the start/end of lines, or `--de-search`
+(e.g., `4.0`) for longer lines.
 
 **Sync is off**: Adjust `--movie-start` by a few seconds. If commentary is
 consistently early, increase the value; if late, decrease it.
@@ -374,7 +404,7 @@ the process gets killed, convert to FLAC first (`ffmpeg -i movie.mkv -c:v copy
 ## Credits
 
 Built with the help of Claude (Anthropic). The level-based ducking approach,
-auto-level matching, and Disembaudio energy detection were developed through
+auto-level matching, and Disembaudio silencing were developed through
 extensive iterative testing.
 
 ## License

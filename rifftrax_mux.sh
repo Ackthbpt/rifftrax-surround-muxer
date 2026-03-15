@@ -42,7 +42,7 @@
 #   9. Reassemble into a surround stream and mux back into the MKV
 #
 # Author: Claude (Anthropic) + Paul
-# License: MIT (do whatever you want with it).
+# License: Do whatever you want with it.
 
 set -euo pipefail
 
@@ -121,8 +121,8 @@ Disembaudio / Sync:
   -s, --sync SECONDS      Manual sync override: raw seconds of silence to prepend
                           AFTER trimming. Overrides --movie-start if both given.
   --skip-disembaudio      Parse -d file but don't silence Disembaudio lines
-  --de-search N           Search window around timestamps (default: 3.0s)
-  --de-pad N              Silence padding around detected audio (default: 0.15s)
+  --de-search N           Silence duration after each timestamp (default: 3.0s)
+  --de-pad N              Extra padding before/after silence (default: 0.15s)
 
 Ducking:
   --duck-target N      Target dB for movie during commentary (default: -18)
@@ -587,12 +587,12 @@ def silence_disembaudio(
     silence_pad: float = 0.15,
 ):
     """
-    Silence Disembaudio lines in a RiffTrax WAV file using energy detection.
+    Silence Disembaudio lines by muting a fixed window after each timestamp.
 
-    For each timestamp:
-    1. Look at a window of audio centered on the timestamp
-    2. Compute RMS energy in small frames to find where speech starts/stops
-    3. Silence that region with short fades for smooth transitions
+    Requires accurate timestamps — the script silences from (timestamp - pad)
+    to (timestamp + search_window + pad) with smooth fades.
+
+    No energy detection. No candidate selection. Just silence the window.
     """
     with wave.open(input_wav, "rb") as wf:
         n_channels = wf.getnchannels()
@@ -601,108 +601,56 @@ def silence_disembaudio(
         n_frames = wf.getnframes()
         raw_data = wf.readframes(n_frames)
 
-    # Convert to integer samples
     if sampwidth == 2:
-        fmt = f"<{n_frames * n_channels}h"
-        samples = list(struct.unpack(fmt, raw_data))
-    elif sampwidth == 3:
-        samples = []
-        for i in range(0, len(raw_data), 3):
-            val = int.from_bytes(raw_data[i:i + 3], byteorder="little", signed=True)
-            samples.append(val)
+        samples = list(struct.unpack(f"<{n_frames * n_channels}h", raw_data))
     elif sampwidth == 4:
-        fmt = f"<{n_frames * n_channels}i"
-        samples = list(struct.unpack(fmt, raw_data))
+        samples = list(struct.unpack(f"<{n_frames * n_channels}i", raw_data))
     else:
-        fmt = f"<{n_frames * n_channels}h"
-        samples = list(struct.unpack(fmt, raw_data))
+        samples = list(struct.unpack(f"<{n_frames * n_channels}h", raw_data))
 
-    max_val = (2 ** (sampwidth * 8 - 1)) - 1
     total_samples = len(samples)
-
-    frame_size = int(framerate * 0.02)  # 20ms analysis frames
     silence_count = 0
 
+    # Silence duration: search_window seconds after timestamp (default 3s)
+    # Plus padding on both sides
+    sil_duration = search_window
+    print(f"  Silence mode: {sil_duration:.1f}s window + {silence_pad:.1f}s padding per line", file=sys.stderr)
+
     for ts in timestamps:
-        center_sample = int(ts * framerate) * n_channels
-        half_window = int(search_window / 2.0 * framerate) * n_channels
+        # Silence from (ts - pad) to (ts + duration + pad)
+        sil_start = int((ts - silence_pad) * framerate) * n_channels
+        sil_end = int((ts + sil_duration + silence_pad) * framerate) * n_channels
 
-        win_start = max(0, center_sample - half_window)
-        win_end = min(total_samples, center_sample + half_window)
-        if win_start >= win_end:
+        sil_start = max(0, sil_start)
+        sil_end = min(total_samples, sil_end)
+
+        if sil_start >= sil_end:
+            print(f"  SKIPPED at {ts:.1f}s (out of range)", file=sys.stderr)
             continue
 
-        # Compute per-frame RMS energy
-        frame_samples = frame_size * n_channels
-        energies = []
-        frame_positions = []
+        # Smooth fades (30ms)
+        fade_len = int(0.03 * framerate) * n_channels
 
-        pos = win_start
-        while pos + frame_samples <= win_end:
-            frame = samples[pos:pos + frame_samples]
-            rms = math.sqrt(sum(s * s for s in frame) / len(frame)) / max_val
-            energies.append(rms)
-            frame_positions.append(pos)
-            pos += frame_samples
+        # Fade out
+        fo_start = max(0, sil_start - fade_len)
+        for j in range(fo_start, sil_start):
+            progress = (j - fo_start) / max(1, sil_start - fo_start)
+            samples[j] = int(samples[j] * (1.0 - progress))
 
-        if not energies:
-            continue
+        # Silence
+        for j in range(sil_start, sil_end):
+            samples[j] = 0
 
-        # Noise floor from quietest 20% of frames
-        sorted_e = sorted(energies)
-        noise_idx = max(1, len(sorted_e) // 5)
-        noise_floor = sorted_e[noise_idx - 1]
+        # Fade in
+        fi_end = min(total_samples, sil_end + fade_len)
+        for j in range(sil_end, fi_end):
+            progress = (j - sil_end) / max(1, fi_end - sil_end)
+            if j < total_samples:
+                samples[j] = int(samples[j] * progress)
 
-        # Speech threshold: well above noise floor
-        threshold = max(noise_floor * 4.0, 0.005)
-
-        # Find ALL active frames in the window and silence the entire span
-        # from first speech to last speech. This handles long lines where
-        # Disembaudio pauses mid-sentence, which the old single-cluster
-        # approach would miss.
-        above = [e > threshold for e in energies]
-
-        # Find first and last frame above threshold
-        first_active = None
-        last_active = None
-        for idx_e, is_above in enumerate(above):
-            if is_above:
-                if first_active is None:
-                    first_active = idx_e
-                last_active = idx_e
-
-        if first_active is not None:
-            sil_start = frame_positions[first_active]
-            sil_end = frame_positions[last_active] + frame_samples if last_active < len(frame_positions) else win_end
-
-            # Padding
-            pad = int(silence_pad * framerate) * n_channels
-            sil_start = max(0, sil_start - pad)
-            sil_end = min(total_samples, sil_end + pad)
-
-            # Smooth fades (30ms)
-            fade_len = int(0.03 * framerate) * n_channels
-
-            # Fade out before silence
-            fo_start = max(0, sil_start - fade_len)
-            for j in range(fo_start, sil_start):
-                progress = (j - fo_start) / max(1, sil_start - fo_start)
-                samples[j] = int(samples[j] * (1.0 - progress))
-
-            # Silence
-            for j in range(sil_start, min(sil_end, total_samples)):
-                samples[j] = 0
-
-            # Fade in after silence
-            fi_end = min(total_samples, sil_end + fade_len)
-            for j in range(sil_end, fi_end):
-                progress = (j - sil_end) / max(1, fi_end - sil_end)
-                if j < total_samples:
-                    samples[j] = int(samples[j] * progress)
-
-            silence_count += 1
-            dur_ms = (sil_end - sil_start) / n_channels / framerate * 1000
-            print(f"  Silenced at {ts:.1f}s ({dur_ms:.0f}ms detected)", file=sys.stderr)
+        silence_count += 1
+        dur_ms = (sil_end - sil_start) / n_channels / framerate * 1000
+        print(f"  Silenced at {ts:.1f}s ({dur_ms:.0f}ms)", file=sys.stderr)
 
     # Write output
     if sampwidth == 2:
